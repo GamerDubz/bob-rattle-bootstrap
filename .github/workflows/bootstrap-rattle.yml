@@ -1,0 +1,209 @@
+name: Bootstrap pinned public Rattle
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: bootstrap-pinned-public-rattle
+  cancel-in-progress: false
+
+env:
+  RATTLE_SOURCE: https://github.com/anthropics/rattle.git
+  RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+  EXPECTED_COMPILER_SHA: f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+  RUST_NIGHTLY: nightly-2026-08-15
+  RUST_NIGHTLY_SHORT_COMMIT: d453bdd8f
+  RUST_TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    permissions: {}
+    steps:
+      - name: Check runner capacity and create job-local swap
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          evidence="$RUNNER_TEMP/rattle-evidence"
+          mkdir -- "$evidence"
+          exec > >(tee "$evidence/runner-preflight.log") 2>&1
+          date -u
+          uname -a
+          printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          nproc
+          free -h
+          findmnt -n --target /mnt -o TARGET,SOURCE,FSTYPE
+          df -h /mnt "$RUNNER_TEMP"
+          [[ "$(uname -m)" == x86_64 ]]
+          grep -qw avx2 /proc/cpuinfo
+          ram_kib=$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)
+          (( ram_kib >= 14 * 1024 * 1024 )) || { echo 'Need at least 14 GiB of installed RAM.'; exit 1; }
+          avail=$(df -PB1 /mnt | awk 'NR == 2 { print $4 }')
+          (( avail >= 48 * 1024 * 1024 * 1024 )) || {
+            echo 'Need 48 GiB free on /mnt: 24 GiB swap plus at least 24 GiB build and evidence headroom.'
+            exit 1
+          }
+          work=$(sudo -n mktemp -d /mnt/rattle-bootstrap.XXXXXXXX)
+          printf 'RATTLE_WORK=%s\n' "$work" >> "$GITHUB_ENV"
+          sudo -n chown "$(id -u):$(id -g)" "$work"
+          swap="$work/swapfile"
+          sudo -n install -m 0600 /dev/null "$swap"
+          sudo -n fallocate --length 24G "$swap"
+          sudo -n mkswap "$swap"
+          sudo -n swapon "$swap"
+          awk -v chosen="$swap" '$1 == chosen { active = 1 } END { exit !active }' /proc/swaps
+          df -h /mnt "$RUNNER_TEMP"
+          free -h
+
+      - name: Fetch exact public source and pinned Rust toolchain
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          exec > >(tee "$RUNNER_TEMP/rattle-evidence/toolchain.log") 2>&1
+          command -v git
+          command -v gcc
+          command -v rustup
+          if ! command -v musl-gcc >/dev/null; then
+            sudo -n apt-get update -qq
+            sudo -n apt-get install -y -qq --no-install-recommends musl-tools
+          fi
+          git init -q "$RATTLE_WORK/source"
+          git -C "$RATTLE_WORK/source" remote add origin "$RATTLE_SOURCE"
+          git -C "$RATTLE_WORK/source" fetch --depth=1 --no-tags origin "$RATTLE_COMMIT"
+          git -C "$RATTLE_WORK/source" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RATTLE_WORK/source" rev-parse HEAD)" = "$RATTLE_COMMIT"
+          git -C "$RATTLE_WORK/source" diff --quiet HEAD --
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal -c clippy -c rustfmt -t "$RUST_TARGET"
+          cd "$RATTLE_WORK/source/antt"
+          rustc_version=$(rustc --version)
+          [[ "$rustc_version" == *"($RUST_NIGHTLY_SHORT_COMMIT "* ]]
+          rustup --version
+          rustc -vV
+          cargo -V
+          gcc --version | sed -n '1p'
+          git --version
+          bash --version | sed -n '1p'
+          rustup target list --installed
+          sha256sum Cargo.lock ../rattle/bootstrap.sh ../rattle/bootstrap/steps.sh
+
+      - name: Run unchanged upstream bootstrap and verify compiler
+        timeout-minutes: 325
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          evidence="$RUNNER_TEMP/rattle-evidence"
+          output="$RUNNER_TEMP/rattle-compiler-public"
+          cd "$RATTLE_WORK/source/rattle"
+          started=$(date -u +%FT%TZ)
+          sample() {
+            date -u
+            grep -E '^(MemTotal|MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
+            grep -E '^(oom_kill|pswpin|pswpout) ' /proc/vmstat || true
+            df -PB1 "$RATTLE_WORK" "$RUNNER_TEMP"
+          }
+          (
+            sample
+            while sleep 60; do sample; done
+          ) > "$evidence/resource-samples.log" 2>&1 &
+          monitor=$!
+          trap 'kill "$monitor" 2>/dev/null || true; wait "$monitor" 2>/dev/null || true' EXIT
+          {
+            TIMEFORMAT='wall=%3R_s user=%3U_s sys=%3S_s'
+            time timeout --kill-after=90s 320m ./bootstrap.sh
+          } 2>&1 | tee "$evidence/bootstrap.log"
+          grep -Fq 'Stages 4 and 5 are equal.' "$evidence/bootstrap.log"
+          cmp --silent build/stage4/rattle build/stage5/rattle
+          cmp --silent build/stage5/rattle build/rattle
+          printf '%s  %s\n' "$EXPECTED_COMPILER_SHA" build/rattle | sha256sum --check -
+          test "$(git rev-parse HEAD)" = "$RATTLE_COMMIT"
+          git diff --quiet HEAD --
+          mkdir -- "$output"
+          install -m 0755 build/rattle "$output/rattle"
+          install -m 0644 ../LICENSE ../NOTICE "$output/"
+          (
+            cd "$output"
+            sha256sum rattle > SHA256SUMS
+          )
+          {
+            printf 'rattle_source=%s\nrattle_commit=%s\n' "$RATTLE_SOURCE" "$RATTLE_COMMIT"
+            printf 'rattle_tree=%s\n' "$(git rev-parse 'HEAD^{tree}')"
+            printf 'runner_image=%s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+            printf 'rust_nightly=%s\nrust_target=%s\n' "$RUST_NIGHTLY" "$RUST_TARGET"
+            printf 'workflow_commit=%s\nworkflow_ref=%s\nrun_id=%s\nrun_attempt=%s\n' \
+              "$GITHUB_SHA" "$GITHUB_WORKFLOW_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'started_utc=%s\nfinished_utc=%s\n' "$started" "$(date -u +%FT%TZ)"
+            printf 'stages_4_and_5_byte_equal=true\ncompiler_sha256=%s\n' "$EXPECTED_COMPILER_SHA"
+            (cd ../antt && rustc -vV && cargo -V)
+            sha256sum bootstrap.sh bootstrap/steps.sh ../antt/Cargo.lock
+          } > "$output/BUILD-INFO.txt"
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rattle-bootstrap-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rattle-evidence/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Upload exact verified compiler from this run
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rattle-compiler-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rattle-compiler-public/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove only this job's swap and build directory
+        if: always()
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ -n "${RATTLE_WORK:-}" ]] || exit 0
+          [[ "$RATTLE_WORK" =~ ^/mnt/rattle-bootstrap\.[a-zA-Z0-9]{8}$ ]]
+          swap="$RATTLE_WORK/swapfile"
+          if awk -v chosen="$swap" '$1 == chosen { active = 1 } END { exit !active }' /proc/swaps; then
+            sudo -n swapoff "$swap"
+          fi
+          sudo -n rm -f -- "$swap"
+          rm -rf -- "$RATTLE_WORK"
+
+  attest:
+    needs: bootstrap
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download only this workflow's verified artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rattle-compiler-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rattle-attestation-input
+
+      - name: Check fixed compiler again before signing provenance
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$RUNNER_TEMP/rattle-attestation-input"
+          printf '%s  rattle\n' "$EXPECTED_COMPILER_SHA" | sha256sum --check -
+          grep -Fx "rattle_source=$RATTLE_SOURCE" BUILD-INFO.txt
+          grep -Fx "rattle_commit=$RATTLE_COMMIT" BUILD-INFO.txt
+          grep -Fx "compiler_sha256=$EXPECTED_COMPILER_SHA" BUILD-INFO.txt
+          grep -Fx "workflow_commit=$GITHUB_SHA" BUILD-INFO.txt
+          grep -Fx 'stages_4_and_5_byte_equal=true' BUILD-INFO.txt
+
+      - name: Sign compiler and build-record provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            ${{ runner.temp }}/rattle-attestation-input/rattle
+            ${{ runner.temp }}/rattle-attestation-input/BUILD-INFO.txt
