@@ -18,7 +18,146 @@ env:
   RUST_TARGET: x86_64-unknown-linux-musl
 
 jobs:
-  bootstrap:
+  source_bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions: {}
+    outputs:
+      sha256: ${{ steps.stage_one.outputs.sha256 }}
+    steps:
+      - name: Check runner capacity and create job-local swap
+        timeout-minutes: 8
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          evidence="$RUNNER_TEMP/rattle-evidence"
+          mkdir -- "$evidence"
+          exec > >(tee "$evidence/runner-preflight.log") 2>&1
+          date -u
+          uname -a
+          printf 'Runner image: %s %s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          nproc
+          free -h
+          findmnt -n --target /mnt -o TARGET,SOURCE,FSTYPE
+          df -h /mnt "$RUNNER_TEMP"
+          [[ "$(uname -m)" == x86_64 ]]
+          grep -qw avx2 /proc/cpuinfo
+          ram_kib=$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)
+          (( ram_kib >= 14 * 1024 * 1024 )) || { echo 'Need at least 14 GiB of installed RAM.'; exit 1; }
+          avail=$(df -PB1 /mnt | awk 'NR == 2 { print $4 }')
+          (( avail >= 48 * 1024 * 1024 * 1024 )) || {
+            echo 'Need 48 GiB free on /mnt: 24 GiB swap plus at least 24 GiB build and evidence headroom.'
+            exit 1
+          }
+          work=$(sudo -n mktemp -d /mnt/rattle-bootstrap.XXXXXXXX)
+          printf 'RATTLE_WORK=%s\n' "$work" >> "$GITHUB_ENV"
+          sudo -n chown "$(id -u):$(id -g)" "$work"
+          swap="$work/swapfile"
+          sudo -n install -m 0600 /dev/null "$swap"
+          sudo -n fallocate --length 24G "$swap"
+          sudo -n mkswap "$swap"
+          sudo -n swapon "$swap"
+          awk -v chosen="$swap" '$1 == chosen { active = 1 } END { exit !active }' /proc/swaps
+          df -h /mnt "$RUNNER_TEMP"
+          free -h
+
+      - name: Fetch exact public source and pinned Rust toolchain
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          exec > >(tee "$RUNNER_TEMP/rattle-evidence/toolchain.log") 2>&1
+          command -v git
+          command -v gcc
+          command -v rustup
+          if ! command -v musl-gcc >/dev/null; then
+            sudo -n apt-get update -qq
+            sudo -n apt-get install -y -qq --no-install-recommends musl-tools
+          fi
+          git init -q "$RATTLE_WORK/source"
+          git -C "$RATTLE_WORK/source" remote add origin "$RATTLE_SOURCE"
+          git -C "$RATTLE_WORK/source" fetch --depth=1 --no-tags origin "$RATTLE_COMMIT"
+          git -C "$RATTLE_WORK/source" checkout -q --detach FETCH_HEAD
+          test "$(git -C "$RATTLE_WORK/source" rev-parse HEAD)" = "$RATTLE_COMMIT"
+          git -C "$RATTLE_WORK/source" diff --quiet HEAD --
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal -c clippy -c rustfmt -t "$RUST_TARGET"
+          cd "$RATTLE_WORK/source/antt"
+          rustc_version=$(rustc --version)
+          [[ "$rustc_version" == *"($RUST_NIGHTLY_SHORT_COMMIT "* ]]
+          rustup --version
+          rustc -vV
+          cargo -V
+          gcc --version | sed -n '1p'
+          git --version
+          bash --version | sed -n '1p'
+          rustup target list --installed
+          sha256sum Cargo.lock ../rattle/bootstrap.sh ../rattle/bootstrap/steps.sh
+
+      - name: Build stages 0 and 1 from pinned source
+        id: stage_one
+        timeout-minutes: 335
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          evidence="$RUNNER_TEMP/rattle-evidence"
+          cd "$RATTLE_WORK/source/rattle"
+          {
+            TIMEFORMAT='wall=%3R_s user=%3U_s sys=%3S_s'
+            time timeout --kill-after=90s 330m bash -Eeuo pipefail -c '
+              source bootstrap/steps.sh
+              mkdir -p build/stage1
+              export ANTT_CACHE_DIR=$PWD/build/stage1/antt-cache
+              echo "Stage 0"
+              build_antt
+              generate_sources
+              bootstrap/mounts/generate.sh
+              echo "Stage 1"
+              compile_with_antt build/stage1/bootstrap
+            '
+          } 2>&1 | tee "$evidence/bootstrap.log"
+          require_pin="$(git rev-parse HEAD)"
+          [[ "$require_pin" == "$RATTLE_COMMIT" ]]
+          git diff --quiet HEAD --
+          test -f build/stage1/bootstrap && test ! -L build/stage1/bootstrap
+          out="$RUNNER_TEMP/rattle-stage1-public"
+          mkdir -- "$out"
+          install -m 0755 build/stage1/bootstrap "$out/bootstrap"
+          digest=$(sha256sum "$out/bootstrap"); digest=${digest%% *}
+          printf 'sha256=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+          printf '%s\n' "$RATTLE_COMMIT" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > "$out/BUILD-ID"
+
+      - name: Upload only stage 1 compiler and build identity
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rattle-stage1-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rattle-stage1-public/
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rattle-stage1-diagnostics-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rattle-evidence/
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Remove only this job's swap and build directory
+        if: always()
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          [[ -n "${RATTLE_WORK:-}" ]] || exit 0
+          [[ "$RATTLE_WORK" =~ ^/mnt/rattle-bootstrap\.[a-zA-Z0-9]{8}$ ]]
+          swap="$RATTLE_WORK/swapfile"
+          if awk -v chosen="$swap" '$1 == chosen { active = 1 } END { exit !active }' /proc/swaps; then
+            sudo -n swapoff "$swap"
+          fi
+          sudo -n rm -f -- "$swap"
+          find "$RATTLE_WORK" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; sudo -n rmdir -- "$RATTLE_WORK"
+
+  complete_bootstrap:
+    needs: source_bootstrap
     runs-on: ubuntu-24.04
     timeout-minutes: 345
     permissions: {}
@@ -91,8 +230,16 @@ jobs:
           rustup target list --installed
           sha256sum Cargo.lock ../rattle/bootstrap.sh ../rattle/bootstrap/steps.sh
 
-      - name: Run unchanged upstream bootstrap and verify compiler
+
+      - name: Download stage 1 only from this run attempt
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rattle-stage1-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rattle-stage1-input
+      - name: Run stages 2 to 5 and verify compiler
         timeout-minutes: 325
+        env:
+          STAGE_ONE_SHA: ${{ needs.source_bootstrap.outputs.sha256 }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -114,7 +261,38 @@ jobs:
           trap 'kill "$monitor" 2>/dev/null || true; wait "$monitor" 2>/dev/null || true' EXIT
           {
             TIMEFORMAT='wall=%3R_s user=%3U_s sys=%3S_s'
-            time timeout --kill-after=90s 320m ./bootstrap.sh
+            time timeout --kill-after=90s 320m bash -Eeuo pipefail -c '
+              source bootstrap/steps.sh
+              mkdir -p build/stage{1..5}
+              export ANTT_CACHE_DIR=$PWD/build/stage1/antt-cache
+              input="$RUNNER_TEMP/rattle-stage1-input"
+              [[ "$STAGE_ONE_SHA" =~ ^[a-f0-9]{64}$ ]]
+              require_plain_files "$input/bootstrap" "$input/BUILD-ID"
+              printf "%s\n" "$RATTLE_COMMIT" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" | cmp - "$input/BUILD-ID"
+              printf "%s  %s\n" "$STAGE_ONE_SHA" "$input/bootstrap" | sha256sum --check -
+              install -m 0755 "$input/bootstrap" build/stage1/bootstrap
+
+              # Recreate only the generated sources and offline Cargo inputs in the fresh job.
+              echo "Restore stage 0 build inputs"
+              build_antt
+              generate_sources
+              bootstrap/mounts/generate.sh
+              echo "Stage 2"
+              compile_with_prover build/stage1/bootstrap build/stage2
+              build_image
+              link build/stage1/bootstrap build/stage2 rattle --image "$image"
+              echo "Stage 3"
+              optimize build/stage2/rattle build/stage3
+              link build/stage2/rattle build/stage3 rattle --image "$image"
+              for stage in 4 5; do
+                echo "Stage $stage"
+                optimize build/stage$((stage - 1))/rattle build/stage$stage -O3 --profile compiler/cli/rattle/profile.txt
+                link build/stage$((stage - 1))/rattle build/stage$stage rattle --image "$image"
+              done
+              diff --recursive --brief build/stage4 build/stage5
+              install build/stage5/rattle build/rattle
+              echo "Stages 4 and 5 are equal."
+            '
           } 2>&1 | tee "$evidence/bootstrap.log"
           grep -Fq 'Stages 4 and 5 are equal.' "$evidence/bootstrap.log"
           cmp --silent build/stage4/rattle build/stage5/rattle
@@ -137,7 +315,7 @@ jobs:
             printf 'workflow_commit=%s\nworkflow_ref=%s\nrun_id=%s\nrun_attempt=%s\n' \
               "$GITHUB_SHA" "$GITHUB_WORKFLOW_REF" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
             printf 'started_utc=%s\nfinished_utc=%s\n' "$started" "$(date -u +%FT%TZ)"
-            printf 'stages_4_and_5_byte_equal=true\ncompiler_sha256=%s\n' "$EXPECTED_COMPILER_SHA"
+            printf 'stages_4_and_5_byte_equal=true\ncompiler_sha256=%s\nstage1_sha256=%s\n' "$EXPECTED_COMPILER_SHA" "$STAGE_ONE_SHA"
             (cd ../antt && rustc -vV && cargo -V)
             sha256sum bootstrap.sh bootstrap/steps.sh ../antt/Cargo.lock
           } > "$output/BUILD-INFO.txt"
@@ -175,7 +353,7 @@ jobs:
           find "$RATTLE_WORK" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; sudo -n rmdir -- "$RATTLE_WORK"
 
   attest:
-    needs: bootstrap
+    needs: complete_bootstrap
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
