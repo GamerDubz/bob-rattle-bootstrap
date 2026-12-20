@@ -172,7 +172,7 @@ jobs:
             sudo -n swapoff "$swap"
           fi
           sudo -n rm -f -- "$swap"
-          rm -rf -- "$RATTLE_WORK"
+          find "$RATTLE_WORK" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; sudo -n rmdir -- "$RATTLE_WORK"
 
   attest:
     needs: bootstrap
